@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getClientSynthesizedAudioUrl } from '../lib/clientAudioSynth';
 import { getCachedAudioBlobUrl } from '../lib/trackVault';
 import { EQPreset, RepeatMode, Track } from '../types/music';
 
@@ -13,6 +14,7 @@ interface UseAudioEngineOptions {
   autoRadio: boolean;
   onSleepTimerExpired?: () => void;
   onTrackPlayed?: (track: Track) => void;
+  onPlaybackError?: (message: string) => void;
 }
 
 export function useAudioEngine({
@@ -24,13 +26,22 @@ export function useAudioEngine({
   autoRadio,
   onSleepTimerExpired,
   onTrackPlayed,
+  onPlaybackError,
 }: UseAudioEngineOptions) {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const eqAudioRef = useRef<HTMLAudioElement | null>(null);
+  const directAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeElementRef = useRef<HTMLAudioElement | null>(null);
+
   const audioCtxRef = useRef<AudioContext | null>(null);
   const filterLowRef = useRef<BiquadFilterNode | null>(null);
   const filterHighRef = useRef<BiquadFilterNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceConnectedRef = useRef(false);
+
+  const playRequestIdRef = useRef(0);
+  const isResolvingPlayRef = useRef(false);
+  const serverAudioUnavailableRef = useRef(false);
+  const idbUrlCacheRef = useRef<Map<string, string>>(new Map());
 
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
@@ -47,6 +58,8 @@ export function useAudioEngine({
   onSleepExpiredRef.current = onSleepTimerExpired;
   const onTrackPlayedRef = useRef(onTrackPlayed);
   onTrackPlayedRef.current = onTrackPlayed;
+  const onPlaybackErrorRef = useRef(onPlaybackError);
+  onPlaybackErrorRef.current = onPlaybackError;
 
   const stateRef = useRef({
     currentTrack,
@@ -57,6 +70,9 @@ export function useAudioEngine({
     shuffle,
     autoRadio,
     sleepTimerMode,
+    playbackRate,
+    volume,
+    isMuted,
   });
   stateRef.current = {
     currentTrack,
@@ -67,24 +83,55 @@ export function useAudioEngine({
     shuffle,
     autoRadio,
     sleepTimerMode,
+    playbackRate,
+    volume,
+    isMuted,
   };
 
-  const ensureAudioElement = useCallback(() => {
-    if (!audioRef.current) {
+  const getEqAudioElement = useCallback(() => {
+    if (!eqAudioRef.current) {
       const el = new Audio();
       el.preload = 'auto';
-      audioRef.current = el;
+      eqAudioRef.current = el;
     }
-    return audioRef.current;
+    return eqAudioRef.current;
   }, []);
 
-  const setupEqGraph = useCallback((el: HTMLAudioElement, isSameOrigin: boolean) => {
-    if (!isSameOrigin || sourceConnectedRef.current) return;
+  const getDirectAudioElement = useCallback(() => {
+    if (!directAudioRef.current) {
+      const el = new Audio();
+      el.preload = 'auto';
+      directAudioRef.current = el;
+    }
+    return directAudioRef.current;
+  }, []);
+
+  const ensureEqConnected = useCallback(async (el: HTMLAudioElement): Promise<void> => {
+    if (sourceConnectedRef.current) {
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        await audioCtxRef.current.resume().catch(() => {});
+      }
+      return;
+    }
+
     try {
-      const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioContextCtor) return;
+
       const ctx = audioCtxRef.current || new AudioContextCtor();
       audioCtxRef.current = ctx;
+
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+
+      // Only route HTMLAudioElement through Web Audio if the context is actively running.
+      // If the browser/iframe blocks AudioContext, leaving the audio element unbound guarantees native sound still plays!
+      if ((ctx.state as string) !== 'running') {
+        return;
+      }
 
       const source = ctx.createMediaElementSource(el);
       const lowShelf = ctx.createBiquadFilter();
@@ -109,7 +156,7 @@ export function useAudioEngine({
       analyserRef.current = analyser;
       sourceConnectedRef.current = true;
     } catch {
-      // Ignore if media element cannot bind Web Audio; native playback continues cleanly
+      // Ignore Web Audio failures; native <audio> playback continues audibly
     }
   }, []);
 
@@ -134,26 +181,24 @@ export function useAudioEngine({
     }
   }, [eqPreset]);
 
-  // Apply volume & mute
+  // Apply volume & mute to both audio elements
   useEffect(() => {
-    const el = audioRef.current;
-    if (!el) return;
-    el.volume = isMuted ? 0 : volume;
+    const targetVol = isMuted ? 0 : volume;
+    if (eqAudioRef.current) eqAudioRef.current.volume = targetVol;
+    if (directAudioRef.current) directAudioRef.current.volume = targetVol;
   }, [volume, isMuted]);
 
-  // Apply playbackRate
+  // Apply playbackRate to both audio elements
   useEffect(() => {
-    const el = audioRef.current;
-    if (!el) return;
-    el.playbackRate = playbackRate;
+    if (eqAudioRef.current) eqAudioRef.current.playbackRate = playbackRate;
+    if (directAudioRef.current) directAudioRef.current.playbackRate = playbackRate;
   }, [playbackRate]);
 
   // Sleep timer countdown effect
   useEffect(() => {
     if (sleepTimerMode !== 'minutes' || sleepTimerRemaining === null) return;
     if (sleepTimerRemaining <= 0) {
-      const el = audioRef.current;
-      if (el) el.pause();
+      activeElementRef.current?.pause();
       setIsPlaying(false);
       setSleepTimerMode('off');
       setSleepTimerRemaining(null);
@@ -164,8 +209,7 @@ export function useAudioEngine({
       setSleepTimerRemaining((prev) => {
         if (prev === null) return null;
         if (prev <= 1) {
-          const el = audioRef.current;
-          if (el) el.pause();
+          activeElementRef.current?.pause();
           setIsPlaying(false);
           setSleepTimerMode('off');
           onSleepExpiredRef.current?.();
@@ -219,88 +263,214 @@ export function useAudioEngine({
     return pool[Math.floor(Math.random() * pool.length)];
   }, []);
 
-  const playTrackInternal = useCallback(
-    async (track: Track, pushHistory = true) => {
-      const el = ensureAudioElement();
-      const prev = stateRef.current.currentTrack;
-      if (pushHistory && prev && prev.id !== track.id) {
-        setHistory((h) => [...h.slice(-24), prev]);
-      }
+  const getServerStreamUrl = useCallback(
+    (track: Track) =>
+      `/api/audio/${encodeURIComponent(track.id)}?bpm=${track.bpm || 88}&genre=${encodeURIComponent(
+        track.genre
+      )}&mood=${encodeURIComponent(track.mood)}&v=2`,
+    []
+  );
 
-      setCurrentTrack(track);
-      setCurrentTime(0);
-      onTrackPlayedRef.current?.(track);
-
-      // Resolve safe playable URL (YouTube/SoundCloud external URLs fall back cleanly to MUSE synthesized stream for uninterrupted audio)
-      let url = track.audioUrl;
-      if (
-        track.sourceType === 'youtube' ||
-        track.sourceType === 'soundcloud' ||
-        !url
-      ) {
-        url = `/api/audio/${track.id}?bpm=${track.bpm}&genre=${encodeURIComponent(
-          track.genre
-        )}&mood=${encodeURIComponent(track.mood)}&v=2`;
-      } else if (url.startsWith('muse-idb://')) {
-        const cachedBlobUrl = await getCachedAudioBlobUrl([track.id, url.replace('muse-idb://', '')]);
-        url =
-          cachedBlobUrl ||
-          `/api/audio/${track.id}?bpm=${track.bpm}&genre=${encodeURIComponent(
-            track.genre
-          )}&mood=${encodeURIComponent(track.mood)}&v=2`;
-      } else if (url.startsWith('/uploads/')) {
-        const cachedBlobUrl = await getCachedAudioBlobUrl([track.id, url]);
-        if (cachedBlobUrl) {
-          try {
-            const headRes = await fetch(url, { method: 'HEAD' });
-            if (!headRes.ok || headRes.headers.get('X-Muse-Fallback') === '1') {
-              url = cachedBlobUrl;
-            }
-          } catch {
-            url = cachedBlobUrl;
-          }
-        }
-      }
+  const tryPlayOnElement = useCallback(
+    async (el: HTMLAudioElement, url: string, reqId: number): Promise<'ok' | 'aborted' | 'not_allowed' | 'failed'> => {
+      if (playRequestIdRef.current !== reqId) return 'aborted';
 
       const isSameOrigin =
         url.startsWith('/') || url.startsWith('data:') || url.startsWith('blob:');
+
+      // Pause whichever element is NOT active
+      const otherEl = el === eqAudioRef.current ? directAudioRef.current : eqAudioRef.current;
+      if (otherEl && !otherEl.paused) {
+        otherEl.pause();
+      }
+      activeElementRef.current = el;
+
       if (isSameOrigin) {
-        setupEqGraph(el, true);
+        void ensureEqConnected(el);
       }
 
-      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
-      }
-
-      el.pause();
+      const { playbackRate: rate, volume: vol, isMuted: muted } = stateRef.current;
       el.src = url;
-      el.playbackRate = playbackRate;
-      el.volume = isMuted ? 0 : volume;
-      el.load();
+      el.playbackRate = rate;
+      el.volume = muted ? 0 : vol;
 
       try {
         await el.play();
-        setIsPlaying(true);
-      } catch {
-        // Fallback to guaranteed MUSE audio stream if external MP3 fails
-        const fallbackUrl = `/api/audio/${track.id}?bpm=${track.bpm}&genre=${encodeURIComponent(
-          track.genre
-        )}&mood=${encodeURIComponent(track.mood)}&v=2`;
-        if (el.src !== window.location.origin + fallbackUrl) {
-          el.src = fallbackUrl;
-          el.load();
-          try {
-            await el.play();
-            setIsPlaying(true);
-          } catch {
-            setIsPlaying(false);
+        if (playRequestIdRef.current !== reqId) {
+          el.pause();
+          return 'aborted';
+        }
+        return 'ok';
+      } catch (err) {
+        if (playRequestIdRef.current !== reqId) return 'aborted';
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          return 'not_allowed';
+        }
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return 'aborted';
+        }
+        return 'failed';
+      }
+    },
+    [ensureEqConnected]
+  );
+
+  const playTrackInternal = useCallback(
+    async (track: Track, pushHistory = true) => {
+      const reqId = ++playRequestIdRef.current;
+      isResolvingPlayRef.current = true;
+
+      try {
+        const eqEl = getEqAudioElement();
+        const directEl = getDirectAudioElement();
+        const prev = stateRef.current.currentTrack;
+        if (pushHistory && prev && prev.id !== track.id) {
+          setHistory((h) => [...h.slice(-24), prev]);
+        }
+
+        setCurrentTrack(track);
+        setCurrentTime(0);
+        setDuration(track.duration || 0);
+        onTrackPlayedRef.current?.(track);
+
+        // Kick AudioContext resume synchronously on user gesture if already created
+        if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+          audioCtxRef.current.resume().catch(() => {});
+        }
+
+        let primaryUrl = (track.audioUrl || '').trim();
+        const isEmbeddedStream =
+          track.sourceType === 'youtube' ||
+          track.sourceType === 'soundcloud' ||
+          !primaryUrl ||
+          primaryUrl.startsWith('/api/audio/');
+
+        if (isEmbeddedStream) {
+          primaryUrl = serverAudioUnavailableRef.current
+            ? getClientSynthesizedAudioUrl(track)
+            : getServerStreamUrl(track);
+        } else if (primaryUrl.startsWith('muse-idb://')) {
+          const cachedSync =
+            idbUrlCacheRef.current.get(track.id) ||
+            idbUrlCacheRef.current.get(primaryUrl);
+          if (cachedSync) {
+            primaryUrl = cachedSync;
+          } else {
+            const cachedBlobUrl = await getCachedAudioBlobUrl([
+              track.id,
+              primaryUrl.replace('muse-idb://', ''),
+            ]);
+            if (playRequestIdRef.current !== reqId) return;
+            if (cachedBlobUrl) {
+              idbUrlCacheRef.current.set(track.id, cachedBlobUrl);
+              idbUrlCacheRef.current.set(primaryUrl, cachedBlobUrl);
+              primaryUrl = cachedBlobUrl;
+            } else {
+              primaryUrl = serverAudioUnavailableRef.current
+                ? getClientSynthesizedAudioUrl(track)
+                : getServerStreamUrl(track);
+            }
           }
-        } else {
+        } else if (primaryUrl.startsWith('/uploads/')) {
+          const cachedSync = idbUrlCacheRef.current.get(track.id);
+          if (cachedSync) {
+            primaryUrl = cachedSync;
+          } else {
+            // Try cached IndexedDB blob in background if /uploads/ fails or returns fallback
+            void getCachedAudioBlobUrl([track.id, primaryUrl]).then((blobUrl) => {
+              if (blobUrl) idbUrlCacheRef.current.set(track.id, blobUrl);
+            });
+          }
+        }
+
+        const isPrimarySameOrigin =
+          primaryUrl.startsWith('/') ||
+          primaryUrl.startsWith('data:') ||
+          primaryUrl.startsWith('blob:');
+
+        let result = await tryPlayOnElement(
+          isPrimarySameOrigin ? eqEl : directEl,
+          primaryUrl,
+          reqId
+        );
+
+        if (result === 'ok') {
+          setIsPlaying(true);
+          return;
+        }
+        if (result === 'aborted') return;
+
+        if (result === 'not_allowed') {
           setIsPlaying(false);
+          onPlaybackErrorRef.current?.(
+            'Trình duyệt đang chờ thao tác bấm Phát. Vui lòng nhấn nút Phát trên thanh trình phát.'
+          );
+          return;
+        }
+
+        // Fallback 1: If /uploads/ failed, try IndexedDB cached audio blob
+        if (track.audioUrl?.startsWith('/uploads/')) {
+          const cachedBlobUrl =
+            idbUrlCacheRef.current.get(track.id) ||
+            (await getCachedAudioBlobUrl([track.id, track.audioUrl]));
+          if (playRequestIdRef.current !== reqId) return;
+          if (cachedBlobUrl) {
+            idbUrlCacheRef.current.set(track.id, cachedBlobUrl);
+            result = await tryPlayOnElement(eqEl, cachedBlobUrl, reqId);
+            if (result === 'ok') {
+              setIsPlaying(true);
+              return;
+            }
+            if (result === 'aborted') return;
+          }
+        }
+
+        // Fallback 2: If server stream hasn't been marked down and wasn't already tried, try /api/audio/
+        if (!primaryUrl.startsWith('/api/audio/') && !serverAudioUnavailableRef.current) {
+          const srvUrl = getServerStreamUrl(track);
+          result = await tryPlayOnElement(eqEl, srvUrl, reqId);
+          if (result === 'ok') {
+            setIsPlaying(true);
+            return;
+          }
+          if (result === 'aborted') return;
+        }
+
+        // Mark server audio stream unavailable if /api/audio failed so future clicks are instant
+        if (primaryUrl.startsWith('/api/audio/') || !serverAudioUnavailableRef.current) {
+          serverAudioUnavailableRef.current = true;
+        }
+
+        // Fallback 3: Guaranteed in-browser synthesized WAV Blob URL (works 100% offline/static)
+        const synthUrl = getClientSynthesizedAudioUrl(track);
+        result = await tryPlayOnElement(eqEl, synthUrl, reqId);
+        if (result === 'ok') {
+          setIsPlaying(true);
+          return;
+        }
+        if (result === 'not_allowed') {
+          setIsPlaying(false);
+          onPlaybackErrorRef.current?.(
+            'Trình duyệt đang chờ thao tác bấm Phát. Vui lòng nhấn nút Phát một lần nữa.'
+          );
+          return;
+        }
+        if (result !== 'aborted') {
+          setIsPlaying(false);
+          onPlaybackErrorRef.current?.('Không thể phát bài hát này trên trình duyệt hiện tại.');
+        }
+      } finally {
+        if (playRequestIdRef.current === reqId) {
+          isResolvingPlayRef.current = false;
         }
       }
     },
-    [ensureAudioElement, setupEqGraph, playbackRate, isMuted, volume]
+    [
+      getEqAudioElement,
+      getDirectAudioElement,
+      getServerStreamUrl,
+      tryPlayOnElement,
+    ]
   );
 
   const playNext = useCallback(() => {
@@ -317,14 +487,14 @@ export function useAudioEngine({
       const idx = shuf ? Math.floor(Math.random() * q.length) : 0;
       const next = q[idx];
       setQueue((prevQ) => prevQ.filter((_, i) => i !== idx));
-      playTrackInternal(next, true);
+      void playTrackInternal(next, true);
       return;
     }
 
     if (radio) {
       const nextRadio = pickNextAutoRadioTrack(cur);
       if (nextRadio) {
-        playTrackInternal(nextRadio, true);
+        void playTrackInternal(nextRadio, true);
         return;
       }
     }
@@ -332,7 +502,7 @@ export function useAudioEngine({
     if (rep === 'all' && catalog.length > 0) {
       const curIdx = cur ? catalog.findIndex((t) => t.id === cur.id) : -1;
       const nextIdx = (curIdx + 1) % catalog.length;
-      playTrackInternal(catalog[nextIdx], true);
+      void playTrackInternal(catalog[nextIdx], true);
       return;
     }
 
@@ -340,7 +510,7 @@ export function useAudioEngine({
   }, [pickNextAutoRadioTrack, playTrackInternal]);
 
   const playPrev = useCallback(() => {
-    const el = audioRef.current;
+    const el = activeElementRef.current;
     if (el && el.currentTime > 3) {
       el.currentTime = 0;
       setCurrentTime(0);
@@ -350,91 +520,144 @@ export function useAudioEngine({
     if (hist.length > 0) {
       const prev = hist[hist.length - 1];
       setHistory((h) => h.slice(0, -1));
-      playTrackInternal(prev, false);
+      void playTrackInternal(prev, false);
     } else if (el) {
       el.currentTime = 0;
       setCurrentTime(0);
     }
   }, [playTrackInternal]);
 
-  // Attach audio event listeners
+  // Attach listeners to BOTH audio elements (only react for whichever element is active)
   useEffect(() => {
-    const el = ensureAudioElement();
+    const eqEl = getEqAudioElement();
+    const directEl = getDirectAudioElement();
 
-    const onTimeUpdate = () => setCurrentTime(el.currentTime || 0);
-    const onLoadedMetadata = () => setDuration(el.duration || 0);
-    const onEnded = () => {
-      if (stateRef.current.sleepTimerMode === 'end_of_track') {
-        el.pause();
-        setIsPlaying(false);
-        setSleepTimerMode('off');
-        setSleepTimerRemaining(null);
-        onSleepExpiredRef.current?.();
-        return;
-      }
-      if (stateRef.current.repeatMode === 'one') {
-        el.currentTime = 0;
-        el.play().catch(() => {});
-        return;
-      }
-      playNext();
-    };
-    const onError = () => {
-      const cur = stateRef.current.currentTrack;
-      if (!cur) return;
-      const fallbackUrl = `/api/audio/${cur.id}?bpm=${cur.bpm}&genre=${encodeURIComponent(
-        cur.genre
-      )}&mood=${encodeURIComponent(cur.mood)}&v=2`;
-      if (!el.src.includes(`/api/audio/${cur.id}`)) {
-        el.src = fallbackUrl;
-        el.load();
-        el.play().catch(() => {});
-      }
+    const bindListeners = (el: HTMLAudioElement) => {
+      const onTimeUpdate = () => {
+        if (activeElementRef.current !== el) return;
+        setCurrentTime(el.currentTime || 0);
+      };
+      const onLoadedMetadata = () => {
+        if (activeElementRef.current !== el) return;
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          setDuration(el.duration);
+        }
+      };
+      const onPlaying = () => {
+        if (activeElementRef.current !== el) return;
+        setIsPlaying(true);
+      };
+      const onPause = () => {
+        if (activeElementRef.current !== el) return;
+        if (!isResolvingPlayRef.current) {
+          setIsPlaying(false);
+        }
+      };
+      const onEnded = () => {
+        if (activeElementRef.current !== el) return;
+        if (stateRef.current.sleepTimerMode === 'end_of_track') {
+          el.pause();
+          setIsPlaying(false);
+          setSleepTimerMode('off');
+          setSleepTimerRemaining(null);
+          onSleepExpiredRef.current?.();
+          return;
+        }
+        if (stateRef.current.repeatMode === 'one') {
+          el.currentTime = 0;
+          el.play().catch(() => {});
+          return;
+        }
+        playNext();
+      };
+      const onError = () => {
+        if (activeElementRef.current !== el || isResolvingPlayRef.current) return;
+        const cur = stateRef.current.currentTrack;
+        if (!cur) return;
+        // If current src is already a synthesized blob URL, do not loop
+        if (el.src.startsWith('blob:')) {
+          setIsPlaying(false);
+          return;
+        }
+        serverAudioUnavailableRef.current = true;
+        const synthUrl = getClientSynthesizedAudioUrl(cur);
+        const eq = getEqAudioElement();
+        activeElementRef.current = eq;
+        eq.src = synthUrl;
+        eq.playbackRate = stateRef.current.playbackRate;
+        eq.volume = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+        eq.play().then(
+          () => setIsPlaying(true),
+          () => setIsPlaying(false)
+        );
+      };
+
+      el.addEventListener('timeupdate', onTimeUpdate);
+      el.addEventListener('loadedmetadata', onLoadedMetadata);
+      el.addEventListener('playing', onPlaying);
+      el.addEventListener('pause', onPause);
+      el.addEventListener('ended', onEnded);
+      el.addEventListener('error', onError);
+
+      return () => {
+        el.removeEventListener('timeupdate', onTimeUpdate);
+        el.removeEventListener('loadedmetadata', onLoadedMetadata);
+        el.removeEventListener('playing', onPlaying);
+        el.removeEventListener('pause', onPause);
+        el.removeEventListener('ended', onEnded);
+        el.removeEventListener('error', onError);
+      };
     };
 
-    el.addEventListener('timeupdate', onTimeUpdate);
-    el.addEventListener('loadedmetadata', onLoadedMetadata);
-    el.addEventListener('ended', onEnded);
-    el.addEventListener('error', onError);
+    const unbindEq = bindListeners(eqEl);
+    const unbindDirect = bindListeners(directEl);
 
     return () => {
-      el.removeEventListener('timeupdate', onTimeUpdate);
-      el.removeEventListener('loadedmetadata', onLoadedMetadata);
-      el.removeEventListener('ended', onEnded);
-      el.removeEventListener('error', onError);
+      unbindEq();
+      unbindDirect();
     };
-  }, [ensureAudioElement, playNext]);
+  }, [getEqAudioElement, getDirectAudioElement, playNext]);
 
   const togglePlay = useCallback(async () => {
-    const el = ensureAudioElement();
-    if (!stateRef.current.currentTrack) {
+    const cur = stateRef.current.currentTrack;
+    if (!cur) {
       if (stateRef.current.allTracks.length > 0) {
         await playTrackInternal(stateRef.current.allTracks[0], false);
       }
       return;
     }
+
     if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
     }
+
+    const el = activeElementRef.current || getEqAudioElement();
+    if (!el.src || el.error) {
+      await playTrackInternal(cur, false);
+      return;
+    }
+
     if (el.paused) {
       try {
         await el.play();
         setIsPlaying(true);
       } catch {
-        setIsPlaying(false);
+        // Re-resolve cleanly via synthesized client audio fallback
+        serverAudioUnavailableRef.current = true;
+        await playTrackInternal(cur, false);
       }
     } else {
       el.pause();
       setIsPlaying(false);
     }
-  }, [ensureAudioElement, playTrackInternal]);
+  }, [getEqAudioElement, playTrackInternal]);
 
   const playTrack = useCallback(
     (track: Track) => {
       if (stateRef.current.currentTrack?.id === track.id) {
-        togglePlay();
+        void togglePlay();
       } else {
-        playTrackInternal(track, true);
+        void playTrackInternal(track, true);
       }
     },
     [playTrackInternal, togglePlay]
@@ -446,7 +669,7 @@ export function useAudioEngine({
       const first = tracks[startIdx] || tracks[0];
       const rest = tracks.slice(startIdx + 1);
       setQueue(rest);
-      playTrackInternal(first, true);
+      void playTrackInternal(first, true);
     },
     [playTrackInternal]
   );
@@ -456,10 +679,11 @@ export function useAudioEngine({
   }, []);
 
   const seek = useCallback((time: number) => {
-    const el = audioRef.current;
+    const el = activeElementRef.current;
     if (!el) return;
-    el.currentTime = time;
-    setCurrentTime(time);
+    const clamped = Math.max(0, Number.isFinite(time) ? time : 0);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
   }, []);
 
   const moveQueueItem = useCallback((index: number, direction: -1 | 1) => {

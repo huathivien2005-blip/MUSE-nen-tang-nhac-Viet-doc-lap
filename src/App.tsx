@@ -74,6 +74,7 @@ function MuseAppContent() {
       void sync.recordListeningHistory(track);
       void sync.recordTrackHit(track.id, 'play');
     },
+    onPlaybackError: (msg) => showToast(msg),
   });
 
   // Theme state (Light romantic ivory-rose default, Dark twilight plum toggle)

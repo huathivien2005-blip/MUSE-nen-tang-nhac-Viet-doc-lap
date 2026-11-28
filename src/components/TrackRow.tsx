@@ -82,7 +82,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
         />
         <div
           className={`absolute inset-0 bg-black/45 flex items-center justify-center transition-opacity ${
-            isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+            isActive ? 'opacity-100' : 'opacity-65 sm:opacity-0 sm:group-hover:opacity-100'
           }`}
         >
           {isActive && isPlaying ? (
@@ -156,6 +156,24 @@ export const TrackRow: React.FC<TrackRowProps> = ({
       </div>
 
       <div className="flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => onPlay(track)}
+          aria-label={isActive && isPlaying ? `Tạm dừng ${track.title}` : `Phát ${track.title}`}
+          title={isActive && isPlaying ? 'Tạm dừng' : 'Phát bài hát'}
+          className={`p-2 rounded-lg transition-colors ${
+            isActive
+              ? 'text-[#d92672] bg-[#fdf0f6] dark:bg-[#311635]'
+              : 'text-[#563f61] dark:text-[#cbb5d6] hover:text-[#d92672]'
+          }`}
+        >
+          {isActive && isPlaying ? (
+            <Pause className="w-4 h-4 fill-current" />
+          ) : (
+            <Play className="w-4 h-4 fill-current" />
+          )}
+        </button>
+
         <button
           type="button"
           onClick={() => onToggleFavorite(track)}
