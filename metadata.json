@@ -1,0 +1,6 @@
+{
+  "name": "MUSE - Nền tảng nhạc Việt độc lập",
+  "description": "Nền tảng nghe nhạc trực tuyến tập trung vào nhạc Việt độc lập (indie, underground, nhạc sinh viên), podcast, sách nói, upload nghệ sĩ và gợi ý AI theo tâm trạng.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

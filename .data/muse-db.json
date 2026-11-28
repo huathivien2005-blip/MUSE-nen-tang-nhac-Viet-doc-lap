@@ -1,0 +1,139 @@
+{
+  "users": {
+    "u_337c1829a5abe718": {
+      "uid": "u_337c1829a5abe718",
+      "username": "congchua_tocmay",
+      "displayName": "Công chúa tóc mây",
+      "role": "listener",
+      "bio": "",
+      "passwordSalt": "c1ab82d045c3a6f5817f38a0512199e9",
+      "passwordHash": "a4f640036d306a1fc4b0d65baa29b694684c18435a30c2051d7b1eaecc4d308cc59047e9b736eb7f7056efbb98bbb85641914910c1b1b5d41da055dbac7f3f28",
+      "followedArtistIds": [],
+      "playbackRate": 1,
+      "eqPreset": "balanced",
+      "favorites": [],
+      "playlists": [],
+      "queueState": {
+        "queueIds": [],
+        "autoRadio": true,
+        "repeatMode": "off",
+        "shuffle": false
+      },
+      "createdAt": "2026-11-20T10:44:40.077Z",
+      "updatedAt": "2026-11-28T11:01:10.110Z",
+      "listeningHistory": []
+    },
+    "u_root_admin": {
+      "uid": "u_root_admin",
+      "username": "admin",
+      "displayName": "Quản trị viên MUSE",
+      "role": "artist",
+      "isAdmin": true,
+      "isRootAdmin": true,
+      "bio": "Tài khoản quản trị viên gốc của nền tảng nhạc Việt độc lập MUSE.",
+      "passwordSalt": "64e4d605079047d0ea8d474e33d63cdf",
+      "passwordHash": "572d8cd77b3924bc6d735a76ede3a79db30098895b0deee5dd7984cc618cbd44593d98c851af0ca66b3c34336912586565e15950b588da9dce79ccc47e4c5305",
+      "followedArtistIds": [],
+      "playbackRate": 1,
+      "eqPreset": "balanced",
+      "favorites": [],
+      "playlists": [],
+      "queueState": {
+        "queueIds": [],
+        "autoRadio": true,
+        "repeatMode": "off",
+        "shuffle": false
+      },
+      "listeningHistory": [],
+      "createdAt": "2026-11-20T11:45:26.021Z",
+      "updatedAt": "2026-11-20T11:45:26.021Z"
+    }
+  },
+  "firebaseUsers": {},
+  "sharedAdminUids": [],
+  "adminInvites": {},
+  "trackMetrics": {
+    "indie-vn-01": {
+      "trackId": "indie-vn-01",
+      "realPlays": 1,
+      "realViews": 1,
+      "updatedAt": "2026-11-20T11:45:43.488Z"
+    },
+    "muse-01": {
+      "trackId": "muse-01",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:17.521Z"
+    },
+    "muse-28": {
+      "trackId": "muse-28",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:20.873Z"
+    },
+    "muse-42": {
+      "trackId": "muse-42",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:26.648Z"
+    },
+    "muse-50": {
+      "trackId": "muse-50",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:30.464Z"
+    },
+    "muse-18": {
+      "trackId": "muse-18",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:31.906Z"
+    },
+    "muse-05": {
+      "trackId": "muse-05",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:34.073Z"
+    },
+    "pod-01": {
+      "trackId": "pod-01",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:00:59.671Z"
+    },
+    "book-03": {
+      "trackId": "book-03",
+      "realPlays": 1,
+      "realViews": 0,
+      "updatedAt": "2026-11-28T11:01:09.289Z"
+    }
+  },
+  "tracks": {
+    "trk_b286a31a6b4f": {
+      "id": "trk_b286a31a6b4f",
+      "uploaderId": "u_337c1829a5abe718",
+      "uploaderName": "Công chúa tóc mây",
+      "title": "Tháng năm này",
+      "artist": "Công chúa tóc mây",
+      "artistId": "artist_u_337c1829a5abe718",
+      "album": "Đĩa Đơn Độc Lập",
+      "genre": "Indie Pop",
+      "mood": "Lãng mạn",
+      "bpm": 92,
+      "duration": 170,
+      "lyrics": "Tháng năm này vội vã",
+      "audioUrl": "/uploads/1795171524020-389761ee718a.mp3",
+      "sourceType": "mp3",
+      "coverUrl": "/uploads/1795171534760-3a99947ed69d.jpg",
+      "coverSeed": "trk_b286a31a6b4f-Tháng năm này",
+      "contentType": "music",
+      "releaseDate": "2026-11-20",
+      "plays": 1,
+      "isPublic": true,
+      "createdAt": "2026-11-20T10:45:53.294Z",
+      "updatedAt": "2026-11-20T10:45:53.294Z"
+    }
+  },
+  "trackReviews": {},
+  "platformReviews": {}
+}
