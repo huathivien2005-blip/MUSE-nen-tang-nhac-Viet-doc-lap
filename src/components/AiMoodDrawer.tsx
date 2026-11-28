@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ListPlus, Play, Send, Sparkles, X } from 'lucide-react';
+import { extractErrorMessage, safeParseResponse } from '../lib/safeJson';
 import { AiMoodRecommendation, Track } from '../types/music';
 import { CoverArtwork } from './CoverArtwork';
 
@@ -66,9 +67,11 @@ export const AiMoodDrawer: React.FC<AiMoodDrawerProps> = ({
           })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Không thể lấy gợi ý từ AI.');
-      setResult(data as AiMoodRecommendation);
+      const parsed = await safeParseResponse<AiMoodRecommendation & { error?: string }>(res);
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(extractErrorMessage(parsed, 'Không thể lấy gợi ý từ AI.'));
+      }
+      setResult(parsed.data as AiMoodRecommendation);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi kết nối dịch vụ AI.');
     } finally {

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Globe, ImagePlus, Music2, Save, UploadCloud, X } from 'lucide-react';
 import { GENRES, MOODS } from '../data/catalog';
+import { extractErrorMessage, safeParseResponse } from '../lib/safeJson';
 import { saveAudioBlobToVault } from '../lib/trackVault';
 import { ContentType, SourceType, Track } from '../types/music';
 
@@ -160,17 +161,33 @@ export const ArtistStudioModal: React.FC<ArtistStudioModalProps> = ({
         }
       }
       if (!resolvedUrl) {
-        const formData = new FormData();
-        formData.append('audio', file);
-        const res = await fetch('/api/upload-audio', { method: 'POST', body: formData });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Tải tệp âm thanh thất bại.');
-        resolvedUrl = data.url;
+        try {
+          const formData = new FormData();
+          formData.append('audio', file);
+          const res = await fetch('/api/upload-audio', { method: 'POST', body: formData });
+          const parsed = await safeParseResponse<{ url?: string; error?: string }>(res);
+          if (parsed.ok && parsed.data?.url) {
+            resolvedUrl = parsed.data.url;
+          } else if (parsed.isNonJsonError) {
+            // Static preview fallback: play & persist full audio directly from IndexedDB
+            resolvedUrl = `muse-idb://media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          } else {
+            throw new Error(extractErrorMessage(parsed, 'Tải tệp âm thanh thất bại.'));
+          }
+        } catch (uploadErr) {
+          if (uploadErr instanceof Error && uploadErr.message.includes('Tải tệp')) {
+            throw uploadErr;
+          }
+          resolvedUrl = `muse-idb://media_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        }
       }
 
       // Persist original audio file in IndexedDB vault so playback survives container restarts
+      const cleanIdbKey = resolvedUrl.startsWith('muse-idb://')
+        ? resolvedUrl.replace('muse-idb://', '')
+        : '';
       await saveAudioBlobToVault(
-        [resolvedUrl, editingTrack?.id || ''].filter(Boolean),
+        [resolvedUrl, cleanIdbKey, editingTrack?.id || ''].filter(Boolean),
         file
       );
 
@@ -178,10 +195,16 @@ export const ArtistStudioModal: React.FC<ArtistStudioModalProps> = ({
       setSourceType('mp3');
 
       // Read actual audio duration using temporary Audio element
-      const tempAudio = new Audio(resolvedUrl);
+      const tempPreviewUrl = resolvedUrl.startsWith('muse-idb://')
+        ? URL.createObjectURL(file)
+        : resolvedUrl;
+      const tempAudio = new Audio(tempPreviewUrl);
       tempAudio.addEventListener('loadedmetadata', () => {
         if (Number.isFinite(tempAudio.duration) && tempAudio.duration > 1) {
           setDuration(Math.round(tempAudio.duration));
+        }
+        if (resolvedUrl.startsWith('muse-idb://')) {
+          URL.revokeObjectURL(tempPreviewUrl);
         }
       });
     } catch (err) {
@@ -205,9 +228,11 @@ export const ArtistStudioModal: React.FC<ArtistStudioModalProps> = ({
       const formData = new FormData();
       formData.append('cover', file);
       const res = await fetch('/api/upload-cover', { method: 'POST', body: formData });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Tải ảnh bìa thất bại.');
-      setCoverUrl(data.url);
+      const parsed = await safeParseResponse<{ url?: string; error?: string }>(res);
+      if (!parsed.ok || !parsed.data?.url) {
+        throw new Error(extractErrorMessage(parsed, 'Tải ảnh bìa thất bại.'));
+      }
+      setCoverUrl(parsed.data.url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi tải ảnh bìa.');
     } finally {

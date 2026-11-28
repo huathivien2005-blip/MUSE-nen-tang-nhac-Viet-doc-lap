@@ -35,6 +35,8 @@ import {
   saveLocalSessionBackup,
   saveTrackToVault,
 } from '../lib/trackVault';
+import { extractErrorMessage, safeParseResponse } from '../lib/safeJson';
+import { offlineLoginAccount, offlineRegisterAccount } from '../lib/offlineAuthFallback';
 import { ALL_CURATED_ITEMS, CURATED_PLAYLISTS } from '../data/catalog';
 import {
   AdminInvite,
@@ -137,8 +139,9 @@ export function useMuseSync() {
   const fetchServerTracks = useCallback(async () => {
     try {
       const res = await fetch('/api/tracks');
-      if (!res.ok) return;
-      const data = await res.json();
+      const parsed = await safeParseResponse<{ tracks?: Track[] }>(res);
+      if (!parsed.ok || !parsed.data) return;
+      const data = parsed.data;
       if (Array.isArray(data.tracks)) {
         const deletedSet = new Set(getDeletedTrackIds());
         const mapped: Track[] = data.tracks
@@ -177,8 +180,12 @@ export function useMuseSync() {
   const fetchServerReviews = useCallback(async () => {
     try {
       const res = await fetch('/api/reviews');
-      if (!res.ok) return;
-      const data = await res.json();
+      const parsed = await safeParseResponse<{
+        trackReviews?: TrackReview[];
+        platformReviews?: PlatformReview[];
+      }>(res);
+      if (!parsed.ok || !parsed.data) return;
+      const data = parsed.data;
       if (Array.isArray(data.trackReviews)) {
         setServerTrackReviews(
           data.trackReviews.map((r: TrackReview) => ({ ...r, storageSource: 'server' }))
@@ -201,8 +208,9 @@ export function useMuseSync() {
   const fetchTrackMetrics = useCallback(async () => {
     try {
       const res = await fetch('/api/metrics/tracks');
-      if (!res.ok) return;
-      const data = await res.json();
+      const parsed = await safeParseResponse<{ metrics?: Record<string, TrackMetrics> }>(res);
+      if (!parsed.ok || !parsed.data) return;
+      const data = parsed.data;
       if (data.metrics && typeof data.metrics === 'object') {
         setTrackMetrics(data.metrics as Record<string, TrackMetrics>);
       }
@@ -420,19 +428,48 @@ export function useMuseSync() {
   const restoreLocalSession = useCallback(
     async (token: string) => {
       try {
+        const backup = readLocalSessionBackup();
+        if (token.startsWith('offline:') && backup) {
+          applyLocalUserSession(
+            {
+              ...backup,
+              queueState: {
+                autoRadio: backup.autoRadio,
+                shuffle: backup.shuffle,
+                repeatMode: backup.repeatMode,
+              },
+            },
+            token
+          );
+          return true;
+        }
+
         const res = await fetch('/api/auth/me', {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.user) {
-            applyLocalUserSession(data.user, token);
-            return true;
-          }
+        const meParsed = await safeParseResponse<{ user?: Record<string, unknown> }>(res);
+        if (meParsed.ok && meParsed.data?.user) {
+          applyLocalUserSession(meParsed.data.user, token);
+          return true;
+        }
+
+        // If backend returned non-JSON (e.g. 404 on static preview), keep backed-up session active
+        if (meParsed.isNonJsonError && backup) {
+          applyLocalUserSession(
+            {
+              ...backup,
+              queueState: {
+                autoRadio: backup.autoRadio,
+                shuffle: backup.shuffle,
+                repeatMode: backup.repeatMode,
+              },
+            },
+            token
+          );
+          return true;
         }
 
         // Token was invalid/expired (e.g. server container restarted & reset .data/). Try auto-recovery via saved credentials!
-        const backup = readLocalSessionBackup();
         const creds = readJsonStorage<SavedCredential[]>(SAVED_CREDS_KEY, []);
         const matchedCred =
           (backup ? creds.find((c) => c.username === backup.username) : null) ||
@@ -447,16 +484,19 @@ export function useMuseSync() {
               password: matchedCred.password,
             }),
           });
-          if (loginRes.ok) {
-            const loginData = await loginRes.json();
-            localStorage.setItem(LOCAL_TOKEN_KEY, loginData.token);
-            setLocalToken(loginData.token);
-            applyLocalUserSession(loginData.user, loginData.token);
+          const loginParsed = await safeParseResponse<{
+            token?: string;
+            user?: Record<string, unknown>;
+          }>(loginRes);
+          if (loginParsed.ok && loginParsed.data?.token && loginParsed.data?.user) {
+            localStorage.setItem(LOCAL_TOKEN_KEY, loginParsed.data.token);
+            setLocalToken(loginParsed.data.token);
+            applyLocalUserSession(loginParsed.data.user, loginParsed.data.token);
             return true;
           }
 
           // Server DB was wiped on restart -> re-create the remembered account & restore library seamlessly
-          if (loginRes.status === 401 && backup) {
+          if (loginParsed.status === 401 && !loginParsed.isNonJsonError && backup) {
             const regRes = await fetch('/api/auth/register', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -467,9 +507,12 @@ export function useMuseSync() {
                 role: backup.role || 'artist',
               }),
             });
-            if (regRes.ok) {
-              const regData = await regRes.json();
-              const newToken = String(regData.token);
+            const regParsed = await safeParseResponse<{
+              token?: string;
+              user?: Record<string, unknown>;
+            }>(regRes);
+            if (regParsed.ok && regParsed.data?.token && regParsed.data?.user) {
+              const newToken = String(regParsed.data.token);
               localStorage.setItem(LOCAL_TOKEN_KEY, newToken);
               setLocalToken(newToken);
               // Push backed up profile & library back to server
@@ -499,7 +542,7 @@ export function useMuseSync() {
               });
               applyLocalUserSession(
                 {
-                  ...regData.user,
+                  ...regParsed.data.user,
                   bio: backup.bio,
                   followedArtistIds: backup.followedArtistIds,
                   playbackRate: backup.playbackRate,
@@ -519,6 +562,21 @@ export function useMuseSync() {
         setLocalToken(null);
         return false;
       } catch {
+        const backup = readLocalSessionBackup();
+        if (backup) {
+          applyLocalUserSession(
+            {
+              ...backup,
+              queueState: {
+                autoRadio: backup.autoRadio,
+                shuffle: backup.shuffle,
+                repeatMode: backup.repeatMode,
+              },
+            },
+            token
+          );
+          return true;
+        }
         return false;
       }
     },
@@ -612,10 +670,10 @@ export function useMuseSync() {
             role: resolvedRole,
           }),
         });
-        if (res.ok) {
-          const data = await res.json();
-          serverIsAdmin = Boolean(data.isAdmin);
-          serverIsRoot = Boolean(data.isRootAdmin);
+        const parsed = await safeParseResponse<{ isAdmin?: boolean; isRootAdmin?: boolean }>(res);
+        if (parsed.ok && parsed.data) {
+          serverIsAdmin = Boolean(parsed.data.isAdmin);
+          serverIsRoot = Boolean(parsed.data.isRootAdmin);
         }
       } catch {
         // Non-fatal
@@ -793,21 +851,99 @@ export function useMuseSync() {
     });
   }, []);
 
-  // Auth Actions
+  // Auth Actions (with safe JSON parsing & resilient offline fallback if backend returns 404/non-JSON)
   const localLogin = useCallback(
     async (username: string, password: string, remember: boolean) => {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Đăng nhập thất bại.');
+      const cleanUsername = username.trim().toLowerCase();
+      let shouldFallbackOffline = false;
 
-      localStorage.setItem(LOCAL_TOKEN_KEY, data.token);
-      setLocalToken(data.token);
-      applyLocalUserSession(data.user, data.token);
-      saveCredentialLocally(data.user.username, password, data.user.displayName, remember);
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const parsed = await safeParseResponse<{
+          token?: string;
+          user?: Record<string, unknown>;
+          error?: string;
+        }>(res);
+
+        if (parsed.ok && parsed.data?.token && parsed.data?.user) {
+          localStorage.setItem(LOCAL_TOKEN_KEY, parsed.data.token);
+          setLocalToken(parsed.data.token);
+          applyLocalUserSession(parsed.data.user, parsed.data.token);
+          saveCredentialLocally(
+            String(parsed.data.user.username || cleanUsername),
+            password,
+            String(parsed.data.user.displayName || cleanUsername),
+            remember
+          );
+          return;
+        }
+
+        if (!parsed.isNonJsonError) {
+          throw new Error(extractErrorMessage(parsed, 'Đăng nhập thất bại.'));
+        }
+        shouldFallbackOffline = true;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          shouldFallbackOffline = true;
+        } else {
+          throw err;
+        }
+      }
+
+      if (shouldFallbackOffline) {
+        const offlineSession = await offlineLoginAccount(cleanUsername, password);
+        if (offlineSession) {
+          const backup = readLocalSessionBackup();
+          const mergedUser =
+            backup && backup.username === cleanUsername
+              ? {
+                  ...offlineSession.user,
+                  bio: backup.bio,
+                  followedArtistIds: backup.followedArtistIds,
+                  playbackRate: backup.playbackRate,
+                  eqPreset: backup.eqPreset,
+                  favorites: backup.favorites,
+                  playlists: backup.playlists,
+                  listeningHistory: backup.listeningHistory,
+                }
+              : offlineSession.user;
+          localStorage.setItem(LOCAL_TOKEN_KEY, offlineSession.token);
+          setLocalToken(offlineSession.token);
+          applyLocalUserSession(mergedUser, offlineSession.token);
+          saveCredentialLocally(
+            String(offlineSession.user.username || cleanUsername),
+            password,
+            String(offlineSession.user.displayName || cleanUsername),
+            remember
+          );
+          return;
+        }
+
+        // Also check saved credentials on this browser if server was unreachable
+        const saved = readJsonStorage<SavedCredential[]>(SAVED_CREDS_KEY, []).find(
+          (c) => c.username.toLowerCase() === cleanUsername && c.password === password
+        );
+        if (saved) {
+          const provisioned = await offlineRegisterAccount(
+            saved.username,
+            saved.password,
+            saved.displayName,
+            'artist'
+          );
+          localStorage.setItem(LOCAL_TOKEN_KEY, provisioned.token);
+          setLocalToken(provisioned.token);
+          applyLocalUserSession(provisioned.user, provisioned.token);
+          return;
+        }
+
+        throw new Error(
+          'Máy chủ đăng nhập tạm thời không phản hồi (404). Bạn có thể chuyển sang tab "Đăng ký nhanh" để tạo hồ sơ trên thiết bị này hoặc chọn "Tiếp tục với Google".'
+        );
+      }
     },
     [applyLocalUserSession, saveCredentialLocally]
   );
@@ -820,18 +956,62 @@ export function useMuseSync() {
       role: 'listener' | 'artist',
       remember: boolean
     ) => {
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, displayName, role }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Đăng ký thất bại.');
+      let shouldFallbackOffline = false;
 
-      localStorage.setItem(LOCAL_TOKEN_KEY, data.token);
-      setLocalToken(data.token);
-      applyLocalUserSession(data.user, data.token);
-      saveCredentialLocally(data.user.username, password, data.user.displayName, remember);
+      try {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, displayName, role }),
+        });
+        const parsed = await safeParseResponse<{
+          token?: string;
+          user?: Record<string, unknown>;
+          error?: string;
+        }>(res);
+
+        if (parsed.ok && parsed.data?.token && parsed.data?.user) {
+          localStorage.setItem(LOCAL_TOKEN_KEY, parsed.data.token);
+          setLocalToken(parsed.data.token);
+          applyLocalUserSession(parsed.data.user, parsed.data.token);
+          saveCredentialLocally(
+            String(parsed.data.user.username || username),
+            password,
+            String(parsed.data.user.displayName || displayName || username),
+            remember
+          );
+          return;
+        }
+
+        if (!parsed.isNonJsonError) {
+          throw new Error(extractErrorMessage(parsed, 'Đăng ký thất bại.'));
+        }
+        shouldFallbackOffline = true;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          shouldFallbackOffline = true;
+        } else {
+          throw err;
+        }
+      }
+
+      if (shouldFallbackOffline) {
+        const offlineSession = await offlineRegisterAccount(
+          username,
+          password,
+          displayName,
+          role
+        );
+        localStorage.setItem(LOCAL_TOKEN_KEY, offlineSession.token);
+        setLocalToken(offlineSession.token);
+        applyLocalUserSession(offlineSession.user, offlineSession.token);
+        saveCredentialLocally(
+          String(offlineSession.user.username || username),
+          password,
+          String(offlineSession.user.displayName || displayName || username),
+          remember
+        );
+      }
     },
     [applyLocalUserSession, saveCredentialLocally]
   );
@@ -893,15 +1073,19 @@ export function useMuseSync() {
   // Helper to sync local-account state to Express backend
   const pushLocalSync = useCallback(
     async (patch: Record<string, unknown>) => {
-      if (!localToken) return;
-      await fetch('/api/sync', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${localToken}`,
-        },
-        body: JSON.stringify(patch),
-      });
+      if (!localToken || localToken.startsWith('offline:')) return;
+      try {
+        await fetch('/api/sync', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localToken}`,
+          },
+          body: JSON.stringify(patch),
+        });
+      } catch {
+        // Non-fatal; localSessionBackup remains up to date
+      }
     },
     [localToken]
   );
@@ -1292,24 +1476,37 @@ export function useMuseSync() {
       } else if (localToken) {
         const isExistingServer = Boolean(editingId) && serverTracks.some((st) => st.id === editingId);
         const generatedId = editingId || `trk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const endpoint = isExistingServer && editingId ? `/api/tracks/${editingId}` : '/api/tracks';
-        const method = isExistingServer && editingId ? 'PUT' : 'POST';
-        const res = await fetch(endpoint, {
-          method,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${localToken}`,
-          },
-          body: JSON.stringify(
-            method === 'POST'
-              ? { ...payload, id: generatedId, createdAt: nowIso }
-              : payload
-          ),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Không thể lưu bài hát.');
+        let serverSaved: Track | undefined;
 
-        const serverSaved = data.track as Track | undefined;
+        if (!localToken.startsWith('offline:')) {
+          try {
+            const endpoint =
+              isExistingServer && editingId ? `/api/tracks/${editingId}` : '/api/tracks';
+            const method = isExistingServer && editingId ? 'PUT' : 'POST';
+            const res = await fetch(endpoint, {
+              method,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${localToken}`,
+              },
+              body: JSON.stringify(
+                method === 'POST'
+                  ? { ...payload, id: generatedId, createdAt: nowIso }
+                  : payload
+              ),
+            });
+            const parsed = await safeParseResponse<{ track?: Track; error?: string }>(res);
+            if (!parsed.ok && !parsed.isNonJsonError) {
+              throw new Error(extractErrorMessage(parsed, 'Không thể lưu bài hát.'));
+            }
+            if (parsed.ok && parsed.data?.track) {
+              serverSaved = parsed.data.track;
+            }
+          } catch (err) {
+            if (!(err instanceof TypeError)) throw err;
+          }
+        }
+
         const finalTrack: Track = serverSaved
           ? { ...serverSaved, isCommunityUpload: true, storageSource: 'server' }
           : {
@@ -1467,7 +1664,13 @@ export function useMuseSync() {
 
   // Automatic server re-hydration when local-account user reopens app after a server restart
   useEffect(() => {
-    if (!user || user.authProvider !== 'local-account' || !localToken || !serverTracksLoaded) {
+    if (
+      !user ||
+      user.authProvider !== 'local-account' ||
+      !localToken ||
+      localToken.startsWith('offline:') ||
+      !serverTracksLoaded
+    ) {
       return;
     }
     const deletedSet = new Set(getDeletedTrackIds());
@@ -1509,12 +1712,10 @@ export function useMuseSync() {
                 const form = new FormData();
                 form.append('audio', cachedBlob, `${t.id}.mp3`);
                 const upRes = await fetch('/api/upload-audio', { method: 'POST', body: form });
-                if (upRes.ok) {
-                  const upData = await upRes.json();
-                  if (upData.url) {
-                    resolvedAudioUrl = upData.url;
-                    await saveAudioBlobToVault([t.id, resolvedAudioUrl], cachedBlob);
-                  }
+                const upParsed = await safeParseResponse<{ url?: string }>(upRes);
+                if (upParsed.ok && upParsed.data?.url) {
+                  resolvedAudioUrl = upParsed.data.url;
+                  await saveAudioBlobToVault([t.id, resolvedAudioUrl], cachedBlob);
                 }
               }
             } else if (resolvedAudioUrl.startsWith('muse-idb://')) {
@@ -1550,18 +1751,16 @@ export function useMuseSync() {
               isPublic: true,
             }),
           });
-          if (res.ok) {
-            const data = await res.json();
-            if (data.track) {
-              const updated: Track = {
-                ...data.track,
-                isCommunityUpload: true,
-                storageSource: 'server',
-              };
-              await saveTrackToVault(updated);
-              setVaultTracks((prev) => [updated, ...prev.filter((item) => item.id !== updated.id)]);
-              restoredAny = true;
-            }
+          const parsed = await safeParseResponse<{ track?: Track }>(res);
+          if (parsed.ok && parsed.data?.track) {
+            const updated: Track = {
+              ...parsed.data.track,
+              isCommunityUpload: true,
+              storageSource: 'server',
+            };
+            await saveTrackToVault(updated);
+            setVaultTracks((prev) => [updated, ...prev.filter((item) => item.id !== updated.id)]);
+            restoredAny = true;
           }
         } catch {
           // Will retry on next focus/session
@@ -1698,6 +1897,9 @@ export function useMuseSync() {
           handleFirestoreError(err, OperationType.CREATE, `trackReviews/${id}`);
         }
       } else if (localToken) {
+        if (localToken.startsWith('offline:')) {
+          throw new Error('Phiên ngoại tuyến chưa thể gửi bình luận công khai lên máy chủ. Vui lòng thử lại khi kết nối máy chủ sẵn sàng.');
+        }
         const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/reviews`, {
           method: 'POST',
           headers: {
@@ -1706,8 +1908,8 @@ export function useMuseSync() {
           },
           body: JSON.stringify({ rating: safeRating, comment: cleanComment }),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Không thể gửi bình luận.');
+        const parsed = await safeParseResponse<{ error?: string }>(res);
+        if (!parsed.ok) throw new Error(extractErrorMessage(parsed, 'Không thể gửi bình luận.'));
         await fetchServerReviews();
       }
     },
@@ -1768,6 +1970,9 @@ export function useMuseSync() {
           handleFirestoreError(err, OperationType.CREATE, `platformReviews/${id}`);
         }
       } else if (localToken) {
+        if (localToken.startsWith('offline:')) {
+          throw new Error('Phiên ngoại tuyến chưa thể gửi đánh giá công khai lên máy chủ. Vui lòng thử lại khi kết nối máy chủ sẵn sàng.');
+        }
         const res = await fetch('/api/platform-reviews', {
           method: 'POST',
           headers: {
@@ -1780,8 +1985,8 @@ export function useMuseSync() {
             comment: cleanComment,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Không thể gửi đánh giá.');
+        const parsed = await safeParseResponse<{ error?: string }>(res);
+        if (!parsed.ok) throw new Error(extractErrorMessage(parsed, 'Không thể gửi đánh giá.'));
         await fetchServerReviews();
       }
     },
@@ -1905,14 +2110,12 @@ export function useMuseSync() {
           headers,
           body: JSON.stringify({ type }),
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.metric) {
-            setTrackMetrics((prev) => ({
-              ...prev,
-              [trackId]: data.metric as TrackMetrics,
-            }));
-          }
+        const parsed = await safeParseResponse<{ metric?: TrackMetrics }>(res);
+        if (parsed.ok && parsed.data?.metric) {
+          setTrackMetrics((prev) => ({
+            ...prev,
+            [trackId]: parsed.data!.metric as TrackMetrics,
+          }));
         }
       } catch {
         // Non-fatal
@@ -1926,12 +2129,18 @@ export function useMuseSync() {
     setAdminLoading(true);
     try {
       const bearer = await getAuthBearer();
-      if (!bearer) return;
+      if (!bearer || bearer.startsWith('offline:')) return;
       const res = await fetch('/api/admin/overview', {
         headers: { Authorization: `Bearer ${bearer}` },
       });
-      if (!res.ok) return;
-      const data = await res.json();
+      const parsed = await safeParseResponse<{
+        users?: AdminUserSummary[];
+        invites?: AdminInvite[];
+        totalRealPlays?: number;
+        totalRealViews?: number;
+      }>(res);
+      if (!parsed.ok || !parsed.data) return;
+      const data = parsed.data;
       const usersList = (Array.isArray(data.users) ? data.users : []) as AdminUserSummary[];
       const invitesList = (Array.isArray(data.invites) ? data.invites : []) as AdminInvite[];
       const totalRealPlays = Number(data.totalRealPlays || 0);
@@ -1972,8 +2181,8 @@ export function useMuseSync() {
         },
         body: JSON.stringify({ targetUid: targetUser.uid, grant }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Không thể cập nhật quyền quản trị.');
+      const parsed = await safeParseResponse<{ error?: string }>(res);
+      if (!parsed.ok) throw new Error(extractErrorMessage(parsed, 'Không thể cập nhật quyền quản trị.'));
 
       if (
         user.authProvider === 'firebase-google' &&
@@ -2009,16 +2218,20 @@ export function useMuseSync() {
       method: 'POST',
       headers: { Authorization: `Bearer ${bearer}` },
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Không thể tạo mã chia sẻ quyền.');
+    const parsed = await safeParseResponse<{ invite?: AdminInvite; error?: string }>(res);
+    if (!parsed.ok || !parsed.data?.invite) {
+      throw new Error(extractErrorMessage(parsed, 'Không thể tạo mã chia sẻ quyền.'));
+    }
     await fetchAdminOverview();
-    return data.invite as AdminInvite;
+    return parsed.data.invite;
   }, [getAuthBearer, fetchAdminOverview]);
 
   const redeemAdminInvite = useCallback(
     async (code: string): Promise<{ grantedBy: string }> => {
       const bearer = await getAuthBearer();
-      if (!bearer) throw new Error('Vui lòng đăng nhập tài khoản trước khi nhận quyền quản trị.');
+      if (!bearer || bearer.startsWith('offline:')) {
+        throw new Error('Vui lòng đăng nhập tài khoản trực tuyến trước khi nhận quyền quản trị.');
+      }
       const res = await fetch('/api/admin/invites/redeem', {
         method: 'POST',
         headers: {
@@ -2027,11 +2240,12 @@ export function useMuseSync() {
         },
         body: JSON.stringify({ code }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Mã chia sẻ quyền không hợp lệ.');
+      const parsed = await safeParseResponse<{ grantedBy?: string; error?: string }>(res);
+      if (!parsed.ok) throw new Error(extractErrorMessage(parsed, 'Mã chia sẻ quyền không hợp lệ.'));
 
-      setUser((prev) => (prev ? { ...prev, isAdmin: true, adminGrantedBy: data.grantedBy } : prev));
-      return { grantedBy: String(data.grantedBy || 'Quản trị viên') };
+      const grantedBy = String(parsed.data?.grantedBy || 'Quản trị viên');
+      setUser((prev) => (prev ? { ...prev, isAdmin: true, adminGrantedBy: grantedBy } : prev));
+      return { grantedBy };
     },
     [getAuthBearer]
   );

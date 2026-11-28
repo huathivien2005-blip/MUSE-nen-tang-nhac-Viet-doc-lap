@@ -1483,6 +1483,31 @@ async function startServer() {
     }
   });
 
+  // Guarantee all /api/* 404s and internal errors return JSON (never HTML/plain text)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Không tìm thấy đường dẫn API.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (req.path.startsWith('/api')) {
+        const msg = err instanceof Error ? err.message : 'Lỗi xử lý yêu cầu trên máy chủ.';
+        res.status(500).json({ error: msg });
+        return;
+      }
+      next(err);
+    }
+  );
+
   // Vite middleware in development, static dist in production
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
